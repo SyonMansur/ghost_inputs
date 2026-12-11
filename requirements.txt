@@ -1,0 +1,7 @@
+# pick matching torch and torchvision builds for your cuda setup (we used cu130)
+torch>=2.9
+torchvision>=0.24
+numpy>=2.0
+pandas>=2.2
+pyarrow>=17  # parquet label files
+opencv-python-headless>=4.10

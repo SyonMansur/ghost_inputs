@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+# videos, labels, cached frames, checkpoints and renders stay local (the creator's footage is never published)
+data/
+runs/
+outputs/
+scratch/
+# local helpers, not part of the repo: downloading the vids + rendering the explainer video
+download.py
+explainer.py
+# local note on what the creator agreed to, not part of the repo
+DATA_PERMISSIONS.md
