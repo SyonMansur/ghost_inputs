@@ -1,8 +1,9 @@
-# run a trained model on a gameplay clip, saves per-frame probs to outputs/<clip>_pred.csv
+# run a trained model on a gameplay clip, saves per-frame probs + smoothed inputs to outputs/<clip>_pred.csv
 
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -40,9 +41,40 @@ def predict(model, frames, crops, length=32):
     return pd.DataFrame(probs, columns=["p_left", "p_neutral", "p_right", "p_R"])
 
 
+def smooth(values, width):
+    # centered moving avg over time, edges padded
+    padded = np.pad(values, [(width // 2, width // 2)] + [(0, 0)] * (values.ndim - 1), mode="edge")
+    return np.mean([padded[i:i + len(values)] for i in range(width)], 0)
+
+
+def steer_class(pred):
+    # smooth the probs over ~0.25s and only switch when the new class wins by 0.15.
+    # raw argmax switches ~1.6x as often as real inputs do, this keeps acc the same w/o the flicker
+    probs = smooth(pred[["p_left", "p_neutral", "p_right"]].values, 7)
+    out, current = [], probs[0].argmax()
+    for p in probs:
+        if p.max() > p[current] + 0.15:
+            current = p.argmax()
+        out.append(current)
+    return np.array(out)
+
+
+def r_held(pred):
+    # same idea for r: smooth a bit, then press above 0.6 and release below 0.4
+    probs = smooth(pred.p_R.values, 5)
+    out, held = [], probs[0] > 0.5
+    for p in probs:
+        held = p > 0.4 if held else p > 0.6
+        out.append(held)
+    return np.array(out)
+
+
 if __name__ == "__main__":
     frames, crops, _ = load_frames(CLIP, RACE_MASKS if RACE else ())
     pred = predict(load_model(RUN), frames, crops)
+    # readable columns next to the raw probs: which way the stick is held, and whether r is held
+    pred["steer"] = np.array(["left", "neutral", "right"])[steer_class(pred)]
+    pred["R_held"] = r_held(pred).astype(int)
     Path("outputs").mkdir(exist_ok=True)
     pred.to_csv(f"outputs/{Path(CLIP).stem}_pred.csv", index=False)
     print("saved", len(pred), "frames")
