@@ -21,6 +21,7 @@ SETTINGS = {
     "batch_size": 16,
     "window": 32,  # frames per window, ~1s at 30fps
     "lr": 3e-4,
+    "eval_every": 500,  # steps between held-out checks (only when all_tracks is False)
 }
 
 # held-out tracks: mario kart stadium (dry bowser, never seen in training),
@@ -161,7 +162,7 @@ def main():
     run.mkdir(parents=True, exist_ok=True)
     json.dump(s, open(run / "config.json", "w"), indent=1)
 
-    log, start = [], time.time()
+    log, best, start = [], -1, time.time()
     for step in range(1, s["steps"] + 1):
         idx = np.random.randint(len(wins), size=s["batch_size"])
         frames, crops, steer, x, R = get_batch(train, [wins[i] for i in idx], s["window"])
@@ -174,11 +175,18 @@ def main():
         sched.step()
         if step % 100 == 0:
             print(f"step {step} loss {loss.item():.3f} ({time.time() - start:.0f}s)", flush=True)
-        if val and step % 500 == 0:
+        if val and (step % s["eval_every"] == 0 or step == s["steps"]):
             log.append({"step": step, **evaluate(model, val, s["window"])})
             print(log[-1], flush=True)
             json.dump(log, open(run / "metrics.json", "w"), indent=1)
-    torch.save(model.state_dict(), run / "model.pt")
+            # held-out acc jumps around a few % between checks, so keep the best checkpoint instead of the last one
+            score = (log[-1]["steer_acc"] + log[-1]["R_acc"]) / 2
+            if score > best:
+                best = score
+                torch.save(model.state_dict(), run / "model.pt")
+                print(f"saved best so far (step {step})", flush=True)
+    if not val:
+        torch.save(model.state_dict(), run / "model.pt")
 
 
 if __name__ == "__main__":
