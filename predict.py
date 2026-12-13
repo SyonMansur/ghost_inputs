@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pandas as pd
 import torch
@@ -15,6 +16,11 @@ CLIP = "data/syon/my_clip.mov"
 # final_crop for characters in the training data (baby daisy, waluigi, roy, ...), final_full for others
 RUN = "runs/final_crop"
 RACE = False  # True for normal races (also hides the minimap + big item box), False for time trials
+
+# main item slot (1080p px): a disc of radius 70 around (255, 180), read from inside this box
+SLOT = (155, 80, 355, 280)
+yy, xx = np.mgrid[SLOT[1]:SLOT[3], SLOT[0]:SLOT[2]]
+SLOT_DISC = (xx - 255) ** 2 + (yy - 180) ** 2 < 70 ** 2
 
 
 def load_model(run):
@@ -69,12 +75,44 @@ def r_held(pred):
     return np.array(out)
 
 
+def item_uses(path):
+    # l pressed or not for each frame we predict on (same ~30fps sampling as load_frames).
+    # not from the model: the item slot gives it away directly. when an item gets used its icon flashes white
+    # for 1-3 frames (a bright track behind an empty slot ramps up slowly or stays white instead)
+    cap = cv2.VideoCapture(str(path))
+    step = max(1, round(cap.get(cv2.CAP_PROP_FPS) / 30))
+    white, thumbs, i = [], [], 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if i % step == 0:
+            slot = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)[SLOT[1]:SLOT[3], SLOT[0]:SLOT[2]]
+            hsv = cv2.cvtColor(slot, cv2.COLOR_BGR2HSV)
+            white.append(((hsv[..., 2] > 215) & (hsv[..., 1] < 50))[SLOT_DISC].mean())
+            thumbs.append(cv2.resize(slot, (40, 40), interpolation=cv2.INTER_AREA).astype(np.float32))
+        i += 1
+    white = np.array(white)
+    change = np.r_[0, np.abs(np.diff(np.stack(thumbs), axis=0)).mean((1, 2, 3))]
+    calm = white < 0.45  # the use flashes themselves don't count as the slot cycling
+    pressed = np.zeros(len(white), int)
+    last = -99
+    for k in range(1, len(white) - 5):
+        # the roulette after an item box also flashes when it lands, so skip flashes right after the slot was cycling
+        spinning = ((change[max(k - 12, 1):k] > 20) & calm[max(k - 12, 1):k] & calm[max(k - 13, 0):k - 1]).sum() >= 3
+        if white[k] > 0.7 and white[k - 1] < 0.45 and white[k + 1:k + 6].min() < 0.7 and not spinning and k - last > 9:
+            pressed[k:k + 5] = 1  # mark it as a ~0.15s tap
+            last = k
+    return pressed
+
+
 if __name__ == "__main__":
     frames, crops, _ = load_frames(CLIP, RACE_MASKS if RACE else ())
     pred = predict(load_model(RUN), frames, crops)
     # readable columns next to the raw probs: which way the stick is held, and whether r is held
     pred["steer"] = np.array(["left", "neutral", "right"])[steer_class(pred)]
     pred["R_held"] = r_held(pred).astype(int)
+    pred["L_pressed"] = item_uses(CLIP)
     Path("outputs").mkdir(exist_ok=True)
     pred.to_csv(f"outputs/{Path(CLIP).stem}_pred.csv", index=False)
     print("saved", len(pred), "frames")
