@@ -106,6 +106,46 @@ def item_uses(path):
     return pressed
 
 
+def back_cam(path):
+    # x held or not for each frame we predict on (same ~30fps sampling as load_frames).
+    # the back cam is a hard cut to the front of the kart, then a cut back to almost the same view
+    cap = cv2.VideoCapture(str(path))
+    step = max(1, round(cap.get(cv2.CAP_PROP_FPS) / 30))
+    views, i = [], 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if i % step == 0:
+            # small grayscale view of the track, hud cropped out
+            frame = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)[120:900, 300:1620]
+            views.append(cv2.cvtColor(cv2.resize(frame, (132, 78), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY))
+        i += 1
+    views = np.stack(views).astype(np.float32)
+    cut = np.r_[0, np.abs(np.diff(views, axis=0)).mean((1, 2))]
+    # a cut = a jump much bigger than the usual frame to frame change around it
+    # (captures repeat some frames, those 0 diffs are left out of the baseline)
+    spikes = []
+    for k in range(1, len(cut)):
+        window = cut[max(k - 15, 0):k + 16]
+        if cut[k] > 1.6 * np.median(window[window > 0]) + 8:
+            spikes.append(k)
+    # pair a cut in w/ a cut out, shortest pairs first so a stray cut (like an item box flash) can't stretch a
+    # quick tap into a long hold. at most 1s apart (longer "pairs" were tunnels), similar size, and the view
+    # after the cut out has to be closer to the view before the cut in than the frames in between are
+    diff = lambda a, b: np.abs(views[a] - views[b]).mean()
+    taps = []
+    for _, a, b in sorted((b - a, a, b) for j, a in enumerate(spikes) for b in spikes[j + 1:] if 1 < b - a <= 30):
+        if any(a <= y and b >= x for x, y in taps):
+            continue
+        if 0.5 < cut[a] / cut[b] < 2 and diff(a - 1, b) < 0.9 * diff(a - 1, (a + b) // 2):
+            taps.append((a, b))
+    held = np.zeros(len(views), int)
+    for a, b in taps:
+        held[a:b] = 1
+    return held
+
+
 if __name__ == "__main__":
     frames, crops, _ = load_frames(CLIP, RACE_MASKS if RACE else ())
     pred = predict(load_model(RUN), frames, crops)
@@ -113,6 +153,7 @@ if __name__ == "__main__":
     pred["steer"] = np.array(["left", "neutral", "right"])[steer_class(pred)]
     pred["R_held"] = r_held(pred).astype(int)
     pred["L_pressed"] = item_uses(CLIP)
+    pred["X_held"] = back_cam(CLIP)
     Path("outputs").mkdir(exist_ok=True)
     pred.to_csv(f"outputs/{Path(CLIP).stem}_pred.csv", index=False)
     print("saved", len(pred), "frames")
