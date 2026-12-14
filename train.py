@@ -24,9 +24,12 @@ SETTINGS = {
     "eval_every": 500,  # steps between held-out checks (only when all_tracks is False)
 }
 
-# held-out tracks: mario kart stadium (dry bowser, never seen in training),
-# mute city (waluigi) and gba cheese land (baby daisy)
-VAL = ["-VtsHNKG9FU", "Nk5b1l35JjI", "QBh79h-v1N8"]
+# held-out tracks (video id: track (character)). dry bowser never shows up in the training runs
+VAL = {
+    "-VtsHNKG9FU": "mario kart stadium (dry bowser)",
+    "Nk5b1l35JjI": "mute city (waluigi)",
+    "QBh79h-v1N8": "gba cheese land (baby daisy)",
+}
 
 
 def load(videos, crop):
@@ -120,10 +123,11 @@ def loss_fn(outputs, steer, x, R):
 
 
 @torch.no_grad()
-def evaluate(model, data, length):
+def evaluate(model, data, length, names=()):
     model.eval()
     steer_pred, steer_true, R_pred, R_true = [], [], [], []
     wins = windows(data, length, length)  # non-overlapping windows over every val race
+    track = np.repeat([v for v, _ in wins], length)  # which val video each frame is from
     for k in range(0, len(wins), 16):
         frames, crops, steer, x, R = get_batch(data, wins[k:k + 16], length)
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -142,6 +146,11 @@ def evaluate(model, data, length):
         "R_acc": (R_pred == R_true).mean(),
         "R_majority": max(R_true.mean(), 1 - R_true.mean()),
     }
+    # same per held-out track, the overall number hides a lot (it depends on the track + character)
+    for v, name in enumerate(names):
+        here = track == v
+        results[f"steer_acc {name}"] = (steer_pred == steer_true)[here & known].mean()
+        results[f"R_acc {name}"] = (R_pred == R_true)[here].mean()
     return {k: round(float(v), 4) for k, v in results.items()}
 
 
@@ -151,7 +160,7 @@ def main():
     np.random.seed(0)
     videos = sorted(p.name for p in Path("data/frames").iterdir())
     train = load(videos if s["all_tracks"] else [v for v in videos if v not in VAL], s["crop"])
-    val = [] if s["all_tracks"] else load(VAL, s["crop"])
+    val = [] if s["all_tracks"] else load(list(VAL), s["crop"])
     wins = windows(train, s["window"], 4)  # a window starting every 4 frames
     print(f"{len(train)} train vids, {len(wins)} windows, {len(val)} val vids")
 
@@ -176,7 +185,7 @@ def main():
         if step % 100 == 0:
             print(f"step {step} loss {loss.item():.3f} ({time.time() - start:.0f}s)", flush=True)
         if val and (step % s["eval_every"] == 0 or step == s["steps"]):
-            log.append({"step": step, **evaluate(model, val, s["window"])})
+            log.append({"step": step, **evaluate(model, val, s["window"], list(VAL.values()))})
             print(log[-1], flush=True)
             json.dump(log, open(run / "metrics.json", "w"), indent=1)
             # held-out acc jumps around a few % between checks, so keep the best checkpoint instead of the last one
