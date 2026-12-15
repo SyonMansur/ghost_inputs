@@ -21,7 +21,13 @@ SETTINGS = {
     "batch_size": 16,
     "window": 32,  # frames per window, ~1s at 30fps
     "lr": 3e-4,
-    "eval_every": 500,  # steps between held-out checks (only when all_tracks is False)
+    "eval_every": 500,  # steps between held-out checks (VAL when all_tracks is False, and own_test)
+    # fine-tuning on your own gameplay: start from a trained model + mix in your hand labeled races (see prep.py).
+    # they only have r labels, the stick still comes from the creator runs. use a lower lr for this, like 1e-4
+    "init": None,  # e.g. "runs/final_crop/model.pt"
+    "own_races": [],  # e.g. ["race_02", "race_05"], from data/frames_own/
+    "own_test": [],  # your own races held out, to report r acc on your gameplay
+    "own_fraction": 0.5,  # share of each batch from your own races
 }
 
 # held-out tracks (video id: track (character)). dry bowser never shows up in the training runs
@@ -32,11 +38,11 @@ VAL = {
 }
 
 
-def load(videos, crop):
+def load(videos, crop, root="data/frames"):
     # everything fits in ram (~40gb for all 25 tracks w/ crops)
     data = []
     for video in videos:
-        folder = Path("data/frames") / video
+        folder = Path(root) / video
         labels = pd.read_parquet(folder / "labels.parquet")
         frames = torch.from_numpy(np.load(folder / "frames.npy"))
         crops = torch.from_numpy(np.load(folder / "crops.npy")) if crop else None
@@ -139,18 +145,17 @@ def evaluate(model, data, length, names=()):
     model.train()
     steer_pred, steer_true = np.concatenate(steer_pred), np.concatenate(steer_true)
     R_pred, R_true = np.concatenate(R_pred), np.concatenate(R_true)
-    known = steer_true >= 0
-    results = {
-        "steer_acc": (steer_pred == steer_true)[known].mean(),
-        "steer_majority": np.bincount(steer_true[known]).max() / known.sum(),  # always guess the most common
-        "R_acc": (R_pred == R_true).mean(),
-        "R_majority": max(R_true.mean(), 1 - R_true.mean()),
-    }
+    known = steer_true >= 0  # your own races have no stick labels, so those only get r scores
+    results = {"R_acc": (R_pred == R_true).mean(), "R_majority": max(R_true.mean(), 1 - R_true.mean())}
+    if known.any():
+        results["steer_acc"] = (steer_pred == steer_true)[known].mean()
+        results["steer_majority"] = np.bincount(steer_true[known]).max() / known.sum()  # always guess the most common
     # same per held-out track, the overall number hides a lot (it depends on the track + character)
     for v, name in enumerate(names):
         here = track == v
-        results[f"steer_acc {name}"] = (steer_pred == steer_true)[here & known].mean()
         results[f"R_acc {name}"] = (R_pred == R_true)[here].mean()
+        if (here & known).any():
+            results[f"steer_acc {name}"] = (steer_pred == steer_true)[here & known].mean()
     return {k: round(float(v), 4) for k, v in results.items()}
 
 
@@ -161,10 +166,18 @@ def main():
     videos = sorted(p.name for p in Path("data/frames").iterdir())
     train = load(videos if s["all_tracks"] else [v for v in videos if v not in VAL], s["crop"])
     val = [] if s["all_tracks"] else load(list(VAL), s["crop"])
+    own = load(s["own_races"], s["crop"], "data/frames_own")
+    own_test = load(s["own_test"], s["crop"], "data/frames_own")
     wins = windows(train, s["window"], 4)  # a window starting every 4 frames
-    print(f"{len(train)} train vids, {len(wins)} windows, {len(val)} val vids")
+    # your own races go after the creator runs in 1 list, so their windows point past the creator vids
+    own_wins = [(v + len(train), start) for v, start in windows(own, s["window"], 2)]
+    train += own
+    n_own = int(s["batch_size"] * s["own_fraction"]) if own else 0
+    print(f"{len(train)} train vids, {len(wins)} + {len(own_wins)} own windows, {len(val) + len(own_test)} held-out vids")
 
     model = GhostNet(s["crop"]).cuda().to(memory_format=torch.channels_last)
+    if s["init"]:
+        model.load_state_dict(torch.load(s["init"]))
     opt = torch.optim.AdamW(model.parameters(), lr=s["lr"], weight_decay=0.05)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, s["lr"], total_steps=s["steps"], pct_start=0.05)
     run = Path("runs") / s["name"]
@@ -173,8 +186,9 @@ def main():
 
     log, best, start = [], -1, time.time()
     for step in range(1, s["steps"] + 1):
-        idx = np.random.randint(len(wins), size=s["batch_size"])
-        frames, crops, steer, x, R = get_batch(train, [wins[i] for i in idx], s["window"])
+        batch = [wins[i] for i in np.random.randint(len(wins), size=s["batch_size"] - n_own)]
+        batch += [own_wins[i] for i in np.random.randint(len(own_wins), size=n_own)] if n_own else []
+        frames, crops, steer, x, R = get_batch(train, batch, s["window"])
         frames, crops, steer, x = augment(frames, crops, steer, x)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = loss_fn(model(frames, crops), steer, x, R)
@@ -184,17 +198,21 @@ def main():
         sched.step()
         if step % 100 == 0:
             print(f"step {step} loss {loss.item():.3f} ({time.time() - start:.0f}s)", flush=True)
-        if val and (step % s["eval_every"] == 0 or step == s["steps"]):
-            log.append({"step": step, **evaluate(model, val, s["window"], list(VAL.values()))})
+        if (val or own_test) and (step % s["eval_every"] == 0 or step == s["steps"]):
+            log.append({"step": step})
+            if val:
+                log[-1].update(evaluate(model, val, s["window"], list(VAL.values())))
+            if own_test:
+                log[-1].update({f"own {k}": v for k, v in evaluate(model, own_test, s["window"], s["own_test"]).items()})
             print(log[-1], flush=True)
             json.dump(log, open(run / "metrics.json", "w"), indent=1)
             # held-out acc jumps around a few % between checks, so keep the best checkpoint instead of the last one
-            score = (log[-1]["steer_acc"] + log[-1]["R_acc"]) / 2
+            score = np.mean([log[-1][k] for k in ("steer_acc", "R_acc", "own R_acc") if k in log[-1]])
             if score > best:
                 best = score
                 torch.save(model.state_dict(), run / "model.pt")
                 print(f"saved best so far (step {step})", flush=True)
-    if not val:
+    if not (val or own_test):
         torch.save(model.state_dict(), run / "model.pt")
 
 
