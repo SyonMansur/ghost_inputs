@@ -13,9 +13,11 @@ from prep import RACE_MASKS, load_frames
 
 
 CLIP = "data/syon/my_clip.mov"
-# final_crop for characters in the training data (baby daisy, waluigi, roy, ...), final_full for others
-RUN = "runs/final_crop"
-RACE = False  # True for normal races (also hides the minimap + big item box), False for time trials
+# which model:
+#  final_own = final_crop fine-tuned on my own labeled races (train.py w/ init + own_races), best on my gameplay
+#  final_crop for characters in the creator runs (baby daisy, waluigi, roy, ...), final_full for anyone else
+RUN = "runs/final_own"
+RACE = True  # True for normal races (also hides the minimap + big item box), False for time trials
 
 # main item slot (1080p px): a disc of radius 70 around (255, 180), read from inside this box
 SLOT = (155, 80, 355, 280)
