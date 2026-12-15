@@ -80,8 +80,35 @@ def cache(path):
     return path.stem
 
 
+def cache_own(path):
+    # 1 of your own races (no input display), hand labeled in a csv next to it w/ the same name:
+    # button,start,end per row (s). only r is used for training, there are no stick labels so steer = -1 (unknown)
+    labels = pd.read_csv(path.with_suffix(".csv"))
+    frames, crops, index = load_frames(path, RACE_MASKS)  # normal races, so hide the minimap etc. too
+    times = index / cv2.VideoCapture(str(path)).get(cv2.CAP_PROP_FPS)
+    R = np.zeros(len(times), int)
+    for start, end in labels.loc[labels.button == "R", ["start", "end"]].values:
+        R[(times >= start) & (times < end)] = 1
+    folder = Path("data/frames_own") / path.stem
+    folder.mkdir(parents=True, exist_ok=True)
+    np.save(folder / "frames.npy", frames)
+    np.save(folder / "crops.npy", crops)
+    pd.DataFrame({
+        "pts_s": times, "steer": -1, "x": np.nan, "R": R,
+        # race = first to last labeled press, so the countdown and results screen are skipped
+        "race": (times >= labels.start.min()) & (times <= labels.end.max()),
+    }).to_parquet(folder / "labels.parquet")
+    return path.stem
+
+
 if __name__ == "__main__":
     videos = [p for p in sorted(Path("data/raw").glob("*.webm")) if p.stem not in SKIP]
     with ProcessPoolExecutor(len(videos)) as pool:
         for name in pool.map(cache, videos):
             print("done", name)
+    # your own labeled races, if there are any (data/own/<race>.mp4 + data/own/<race>.csv)
+    own = sorted(Path("data/own").glob("*.mp4"))
+    if own:
+        with ProcessPoolExecutor(len(own)) as pool:
+            for name in pool.map(cache_own, own):
+                print("done", name)
