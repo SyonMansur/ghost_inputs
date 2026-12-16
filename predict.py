@@ -18,6 +18,8 @@ CLIP = "data/syon/my_clip.mov"
 #  final_crop for characters in the creator runs (baby daisy, waluigi, roy, ...), final_full for anyone else
 RUN = "runs/final_own"
 RACE = True  # True for normal races (also hides the minimap + big item box), False for time trials
+# nvidia gpu, else apple silicon (a mac), else the cpu (works, just slower)
+DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 # main item slot (1080p px): a disc of radius 70 around (255, 180), read from inside this box
 SLOT = (155, 80, 355, 280)
@@ -27,8 +29,8 @@ SLOT_DISC = (xx - 255) ** 2 + (yy - 180) ** 2 < 70 ** 2
 
 def load_model(run):
     crop = json.load(open(Path(run) / "config.json"))["crop"]
-    model = GhostNet(bool(crop)).cuda().to(memory_format=torch.channels_last)
-    model.load_state_dict(torch.load(Path(run) / "model.pt"))
+    model = GhostNet(bool(crop)).to(DEVICE).to(memory_format=torch.channels_last)
+    model.load_state_dict(torch.load(Path(run) / "model.pt", map_location=DEVICE))  # trained on a cuda gpu
     return model.eval()
 
 
@@ -39,9 +41,10 @@ def predict(model, frames, crops, length=32):
     frames, crops = torch.from_numpy(frames), torch.from_numpy(crops)
     sums, counts = torch.zeros(n, 4), torch.zeros(n, 1)
     for s in list(range(1, n - length, length // 2)) + [n - length]:
-        window_crops = crops[s - 1:s + length][None].cuda() if model.enc_crop is not None else None
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            steer, _, R = model(frames[s - 1:s + length][None].cuda(), window_crops)
+        window_crops = crops[s - 1:s + length][None].to(DEVICE) if model.enc_crop is not None else None
+        # half precision only on nvidia, the mac + cpu run in full precision
+        with torch.autocast(DEVICE, dtype=torch.bfloat16, enabled=DEVICE == "cuda"):
+            steer, _, R = model(frames[s - 1:s + length][None].to(DEVICE), window_crops)
         sums[s:s + length] += torch.cat([steer[0].float().softmax(-1), R[0].float().sigmoid()[:, None]], 1).cpu()
         counts[s:s + length] += 1
     probs = (sums / counts.clamp(min=1)).numpy()
